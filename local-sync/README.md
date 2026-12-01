@@ -18,11 +18,13 @@ SYNC_INTERVAL_MAX_MS=2000
 把示例 `S123456` 换成要同步的店铺 ID 或链接末段。预览不会推送或删除数据。
 
 ```bash
-npm run sync:local -- --shop=S123456                    # 仅预览
-npm run sync:local -- --shop=S123456 --apply            # 正式同步，可能删除已确认不可用的数据
-npm run sync:local -- --shop=S123456 --apply --resume   # 沿用原命令的范围和断点
-npm run sync:local -- --verify-all-16688 --limit=1      # 仅预览一家 16688
+npm run --silent sync:local -- --shop=S123456                    # 仅预览
+npm run --silent sync:local -- --shop=S123456 --apply            # 正式同步，可能删除已确认不可用的数据
+npm run --silent sync:local -- --shop=S123456 --apply --resume   # 沿用原命令的范围和断点
+npm run --silent sync:local -- --verify-all-16688 --limit=1      # 仅预览一家 16688
 ```
+
+同步明细写入 `output/sync-*/sync.log`。用 `sync-start` 返回的路径查看日志进度。任务退出后，终端和日志末尾都会出现 `sync-finish`，包含退出码、耗时、汇总和文件位置。`stats` 为 `null` 时可查看日志中的错误。默认断点为 `output/local-sync-checkpoint.json`，分片使用各自的断点。续跑保留原命令，再加 `--resume`。
 
 不指定店铺或分片会处理所有支持的已收录店铺。按店铺 ID 的 SHA-256 稳定分片；不同地点约定相同总数，每个地点使用不同序号，例如 `1/3`、`2/3`、`3/3`。**分片只避免店铺重复，不协调不同机器的请求速率**；同一出口 IP 的进程不要并行运行，不同出口同时运行也会叠加源站压力，建议错峰。分片期间总数不要变，新增店铺在下一轮覆盖。
 

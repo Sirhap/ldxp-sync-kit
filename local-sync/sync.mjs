@@ -335,15 +335,17 @@ export function describeWorkflow() {
   };
 }
 
-export async function main() {
+/** The agent runner can receive the same counters emitted by the interactive CLI. */
+export async function main(onResult) {
   const options = parseArgs(process.argv.slice(2));
   if (options.explain) { console.log(JSON.stringify(describeWorkflow(), null, 2)); return; }
   if (options.help) {
-    console.log('本地采集并推送店铺快照（默认只预览）\n用法：node local-sync/sync.mjs [--explain] [--apply] [--delete-unavailable] [--verify-all-16688] [--resume] [--shop=店铺ID或地址末段] [--limit=数量] [--concurrency=1..8] [--interval-ms=100以上] [--shard=序号/总数] [--checkpoint=文件]\n配置：local-sync/config.env 或 API_BASE、INGEST_SECRET 环境变量；密钥也可使用项目 .dev.vars');
+    console.log('本地采集并推送店铺快照（默认只预览）\n用法：npm run --silent sync:local -- [--explain] [--apply] [--delete-unavailable] [--verify-all-16688] [--resume] [--shop=店铺ID或地址末段] [--limit=数量] [--concurrency=1..8] [--interval-ms=100以上] [--shard=序号/总数] [--checkpoint=文件]\n配置：local-sync/config.env 或 API_BASE、INGEST_SECRET 环境变量；密钥也可使用项目 .dev.vars');
     return;
   }
   const config = loadConfig();
   const result = await runSync({ ...options, apiBase: config.apiBase, intervalMinMs: config.intervalMinMs, intervalMaxMs: config.intervalMaxMs, secret: config.secret });
+  onResult?.(result);
   if (result.failed) process.exitCode = 1;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => { console.error(`[local-sync] ${error.message}`); process.exitCode = 1; });

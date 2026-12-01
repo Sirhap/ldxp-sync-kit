@@ -1,23 +1,18 @@
 ---
 name: ldxp-local-sync
-description: 从本机采集并增量推送店铺和商品，支持保守限速、跨地点分片与中断续跑；用于用户要求本地同步或预览变化。
+description: 用 ldxp-sync-kit 从本机预览、正式同步或续跑已收录店铺和商品。
 ---
 
-# 本地店铺和商品同步
+# 本地同步
 
-在包含 `local-sync/sync.mjs` 和 `package.json` 的仓库根目录运行。已有项目或同步工具时用该仓库的最新脚本；没有代码时克隆 [Sirhap/ldxp-sync-kit](https://github.com/Sirhap/ldxp-sync-kit)。
-
-已有配置直接使用。首次配置时复制 `local-sync/config.example.env` 为 `local-sync/config.env`，填写 `API_BASE`（正式站为 `https://parity.sirhao.top`）和该目标的 `INGEST_SECRET`。避免打印、转发或提交密钥。整店旧报价读取需要密钥，涉及下架复核的只读预览也一样。
-
-用用户指定的店铺 ID 或链接末段替换示例 `S123456`。
+在现有 `ldxp-sync-kit` 根目录执行。缺少工具时从 [Sirhap/ldxp-sync-kit](https://github.com/Sirhap/ldxp-sync-kit) 获取。已有配置直接用。首次配置复制 `local-sync/config.example.env` 到 `local-sync/config.env`，填写目标 `API_BASE` 和该站的 `INGEST_SECRET`。密钥留在本机配置，不输出到对话或日志。
 
 ```bash
-npm run sync:local -- --shop=S123456                    # 仅预览
-npm run sync:local -- --shop=S123456 --apply            # 按授权同步一店
-npm run sync:local -- --shop=S123456 --apply --resume   # 续跑同一次同步
+npm run --silent sync:local -- --shop=S123456
+npm run --silent sync:local -- --shop=S123456 --apply
+npm run --silent sync:local -- --shop=S123456 --apply --resume
 ```
 
-- 仅查询或预览时省略 `--apply`。正式同步按用户授权范围执行，`--apply` 可能删除已确认不可用的店铺或下架报价。保留其他店铺。打烊店铺须等满 7 天并再次确认；细则见仓库的 `local-sync/README.md`。
-- 续跑沿用同一目标、店铺、分片、`--limit` 和断点文件。多地点用 `--shard=1/3` 等不同序号；各地点共享分片总数，默认单并发、间隔随机 1～2 秒。
-- 16688 采集走 `www.16688.store`，旧链接和原断点仍可用。`--verify-all-16688` 只筛选 16688。部分采集保留未获明确下架确认的旧报价。
-- 单店源站风控时跳过，目标站鉴权失败或限流时停止。检查退出码和最终汇总，分别报告已推送、失败、风控跳过、未处理及已删除数量。需要核对参数和行为时，运行 `npm run sync:local -- --explain`。
+- 按用户授权选择预览或 `--apply`。仅授权同步全部店铺时省略 `--shop`。`--apply` 可能移除报价、店铺及历史。整店报价复核即使在预览中也需要密钥。
+- 续跑沿用原命令和配置，加 `--resume`。上一轮显式指定 `--checkpoint` 时，续跑沿用该路径。默认单并发、随机间隔 1～2 秒。分片、打烊删除和 16688 专项见 `local-sync/README.md` 的对应段落。普通执行直接运行，参数有疑问时才看 `--explain` 或相关文档。
+- 用 `sync-start` 给出的路径读本轮日志，运行中可用 `tail -n 12` 看进度。持续等待原任务，出现 `sync-finish` 后读汇总。旧版直接输出明细时，以进程退出和末尾的「结果」为准。退出码 1 有汇总表示存在失败，`riskSkipped` 已计入 `failed`。报告汇总、日志和断点路径。源站风控跳店，目标鉴权失败或限流后先查原因。
