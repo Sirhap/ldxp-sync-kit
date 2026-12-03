@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import brandRules from "../../src/config/brand-rules.json" with { type: "json" };
 
-export const SNAPSHOT_NORMALIZATION_VERSION = 13;
+export const SNAPSHOT_NORMALIZATION_VERSION = 14;
 
 /**
  * 与 Worker 使用相同的规则配置与快照字段计算增量摘要。
