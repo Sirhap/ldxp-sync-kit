@@ -1,11 +1,11 @@
 import { confirmMissingOffers } from './missingOffers.mjs';
 
-export const MARKET16688_HOST = 'www.16688.store';
+export const MARKET16688_HOST = 'www.16688.com.cn';
 export const MARKET16688_ORIGIN = `https://${MARKET16688_HOST}`;
-export const MARKET16688_HOSTS = [MARKET16688_HOST, '16688.store', 'www.16688.com.cn', '16688.com.cn'];
+export const MARKET16688_HOSTS = [MARKET16688_HOST, '16688.com.cn', 'www.16688.store', '16688.store'];
 export const MARKET16688_MISSING_LIMIT = 12;
 
-/** Keep old links usable while sending requests and generating links on the new domain. */
+/** Normalize supported 16688 aliases to the active storefront domain. */
 export function normalizeMarket16688Url(value) {
   try {
     const url = new URL(value);
