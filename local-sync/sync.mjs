@@ -14,8 +14,15 @@ const syncDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(syncDir, '..');
 const defaultCheckpoint = path.join(root, 'output', 'local-sync-checkpoint.json');
 
+/**
+ * 批量推送参数。服务端 /api/ingest 单次最多接受 5 家店铺、合计 1500 条商品，
+ * 超过直接返回 400，因此批次上限取 5，商品条数留出安全余量。
+ */
+export const BATCH_SIZE = 5;
+const BATCH_MAX_ITEMS = 800;
+
 export function parseArgs(args) {
-  const result = { apply: false, resume: false, deleteUnavailable: false, only16688: false, concurrency: 1, intervalMs: null, shardIndex: 1, shardCount: 1, limit: 0, shops: [], checkpoint: defaultCheckpoint, checkpointExplicit: false };
+  const result = { apply: false, resume: false, deleteUnavailable: false, only16688: false, concurrency: 1, batchSize: BATCH_SIZE, intervalMs: null, shardIndex: 1, shardCount: 1, limit: 0, shops: [], checkpoint: defaultCheckpoint, checkpointExplicit: false };
   for (const arg of args) {
     if (arg === '--apply') result.apply = true;
     else if (arg === '--delete-unavailable') result.deleteUnavailable = true;
@@ -32,10 +39,12 @@ export function parseArgs(args) {
       result.shardIndex = Number(match[1]); result.shardCount = Number(match[2]);
     }
     else if (arg.startsWith('--concurrency=')) result.concurrency = Number(arg.slice(14));
+    else if (arg.startsWith('--batch=')) result.batchSize = Number(arg.slice(8));
     else if (arg.startsWith('--limit=')) result.limit = Number(arg.slice(8));
     else throw new Error(`未知参数: ${arg}`);
   }
   if (!Number.isInteger(result.concurrency) || result.concurrency < 1 || result.concurrency > 8) throw new Error('并发数必须为 1–8');
+  if (!Number.isInteger(result.batchSize) || result.batchSize < 1 || result.batchSize > BATCH_SIZE) throw new Error(`批量推送数量必须为 1–${BATCH_SIZE}`);
   if (result.intervalMs !== null && (!Number.isInteger(result.intervalMs) || result.intervalMs < 100)) throw new Error('请求间隔至少为 100 毫秒');
   if (!Number.isInteger(result.shardCount) || result.shardCount < 1 || result.shardCount > 256 || !Number.isInteger(result.shardIndex) || result.shardIndex < 1 || result.shardIndex > result.shardCount) throw new Error('分片范围无效（1 ≤ 序号 ≤ 总数 ≤ 256）');
   if (!result.checkpointExplicit && result.shardCount > 1) result.checkpoint = path.join(root, 'output', `local-sync-checkpoint-${result.shardIndex}-of-${result.shardCount}.json`);
@@ -121,7 +130,19 @@ export async function runSync(options, deps = {}) {
   const is16688 = (shop) => Boolean(market16688ShopKey(shop.shopUrl));
   const isPartialAdapter = shop => is16688(shop) || shop.adapterType === 'ka123_api';
   const remove = deps.remove || ((shop) => jsonFetch(`${base}/api/admin/shops/${encodeURIComponent(shop.id)}`, { method: 'DELETE', headers: { Authorization: `Bearer ${options.secret}` } }));
-  const push = deps.push || ((entry) => jsonFetch(`${base}/api/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.secret}` }, body: JSON.stringify({ shops: [entry] }) }));
+  const ingestPost = (entries) => jsonFetch(`${base}/api/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.secret}` }, body: JSON.stringify({ shops: entries }) });
+  const push = deps.push || ((entry) => ingestPost([entry]));
+  // 注入了单店 push 的场景（测试替身）不启用批量，避免绕过替身契约。
+  const batchLimit = Math.min(Math.max(1, options.batchSize ?? BATCH_SIZE), BATCH_SIZE);
+  const pushBatch = deps.pushBatch || (deps.push || batchLimit < 2 ? null : ingestPost);
+
+  /** 从推送结果中取出该店铺的唯一结果；数量不为 1 或状态异常都视为失败。 */
+  function pickOutcome(result, shopId) {
+    const outcomes = Array.isArray(result?.outcomes) ? result.outcomes : [];
+    const matches = outcomes.filter((item) => item?.shopId === shopId);
+    if (matches.length !== 1) return null;
+    return ['updated', 'unchanged'].includes(matches[0].status) ? matches[0] : null;
+  }
   if (options.apply && !options.secret && !deps.push) throw new Error('缺少 INGEST_SECRET：请配置 local-sync/config.env、环境变量或项目 .dev.vars');
   const readHeaders = options.secret ? { Authorization: `Bearer ${options.secret}` } : undefined;
   const data = await load(`${base}/api/shops?fields=sync`, { headers: readHeaders });
@@ -184,8 +205,85 @@ export async function runSync(options, deps = {}) {
   if (!options.resume && options.apply) saveCheckpoint(options.checkpoint, state);
   const stats = { total: targets.length, resumed: 0, unchanged: 0, changed: 0, pushed: 0, deleted: 0, closedPending: 0, emptyCandidates: 0, alreadyAbsent: 0, failed: 0, riskSkipped: 0, unprocessed: 0 };
   let cursor = 0;
-  console.log(`[local-sync] ${options.apply ? '执行推送' : '预览（不会写入）'}：${targets.length} 家，分片 ${shardIndex}/${shardCount}，并发 ${options.concurrency}，请求间隔 ${minInterval}～${maxInterval}ms，目标 ${base}`);
+  console.log(`[local-sync] ${options.apply ? '执行推送' : '预览（不会写入）'}：${targets.length} 家，分片 ${shardIndex}/${shardCount}，并发 ${options.concurrency}，批量 ${pushBatch ? batchLimit : 1} 家/请求，请求间隔 ${minInterval}～${maxInterval}ms，目标 ${base}`);
+
+  // 每个 worker 维护自己的一波待推快照：采集本身受源站限速（默认 1–2 秒/店），
+  // 攒满 batchLimit 家再发一次请求，循环结束时冲刷尾部，避免尾部店铺被无限挂起。
+  // 断点一律在对应批次确认成功后才写入，崩溃后 --resume 不会把未送达的店铺当成已完成。
+
+  /** 推送成功后落断点并输出单店结果。 */
+  function finishShop(entry) {
+    if (entry.detailCheckInterrupted) {
+      stats.failed++;
+      console.warn(`[local-sync] ${entry.shop.id}: ${entry.sourceLabel} 下架复核尚未完成，未记录完成断点`);
+      return;
+    }
+    if (options.apply) { state.completed[entry.shop.id] = entry.shop.shopUrl; saveCheckpoint(options.checkpoint, state); }
+    console.log(`[local-sync] ${entry.shop.id}: ${entry.unchanged ? '未变化' : options.apply ? '已推送' : '有变化'}`);
+  }
+
+  /** 推送失败：鉴权或限流错误会熔断后续请求，其余只记该店失败。 */
+  function failShop(entry, error) {
+    if ([401, 403, 429].includes(error?.status)) gate.block();
+    stats.failed++;
+    const message = error?.status === 401
+      ? "目标站拒绝鉴权，请检查该 API_BASE 对应的 INGEST_SECRET"
+      : error instanceof Error ? error.message : String(error);
+    console.warn(`[local-sync] ${entry.shop.id}: 失败，未覆盖原数据：${message}`);
+  }
+
+  /** 主快照确认成功后，补发该店剩余的下架确认批次（必须单独成批以保证删除原子性）。 */
+  async function completePush(entry) {
+    const firstBatchSize = entry.verifyLdxp ? 0 : MARKET16688_MISSING_LIMIT;
+    try {
+      for (let offset = firstBatchSize; offset < entry.confirmedMissingOffers.length; offset += MARKET16688_MISSING_LIMIT) {
+        const chunk = entry.confirmedMissingOffers.slice(offset, offset + MARKET16688_MISSING_LIMIT);
+        const outcome = pickOutcome(await push({
+          shopId: entry.shop.id, shopUrl: entry.shop.shopUrl, ...(entry.partial ? { partial: true } : {}),
+          snapshot: { ...entry.snapshot, items: [] },
+          confirmedMissingOffers: chunk,
+        }), entry.shop.id);
+        if (!outcome) throw new Error('推送结果未确认成功');
+      }
+    } catch (error) {
+      failShop(entry, error);
+      return;
+    }
+    stats.pushed++;
+    finishShop(entry);
+  }
+
+  /** 冲刷一波待推快照；整批请求失败时逐店重试，避免一家店连坐同批其他店铺。 */
+  async function flushWave(wave) {
+    if (!wave.length) return;
+    const batch = wave.splice(0, wave.length);
+    let result = null;
+    let batchError = null;
+    if (pushBatch) {
+      try { result = await pushBatch(batch.map((entry) => entry.payload)); }
+      catch (error) { batchError = error; }
+    }
+    for (const entry of batch) {
+      let outcome = null;
+      let failure = null;
+      if (pushBatch && !batchError) {
+        outcome = pickOutcome(result, entry.shop.id);
+        if (!outcome) failure = new Error('推送结果未确认成功');
+      } else {
+        try {
+          outcome = pickOutcome(await push(entry.payload), entry.shop.id);
+          if (!outcome) failure = new Error('推送结果未确认成功');
+        } catch (error) {
+          failure = error;
+        }
+      }
+      if (failure) { failShop(entry, failure); continue; }
+      await completePush(entry);
+    }
+  }
+
   async function worker() {
+    const wave = [];
     while (cursor < targets.length && !gate.isBlocked()) {
       const shop = targets[cursor++];
       if (options.resume && sameStorefront(state.completed[shop.id], shop.shopUrl)) { stats.resumed++; continue; }
@@ -237,34 +335,29 @@ export async function runSync(options, deps = {}) {
           descriptionPersistence: data.descriptionPersistence, stockObservationSupport: data.stockObservationSupport,
           syncTimestampSupport: data.syncTimestampSupport,
         });
-        if (unchanged) stats.unchanged++;
-        else {
-          stats.changed++;
-          if (options.apply) {
-            const send = async (items, confirmed = []) => {
-              const result = await push({
-                shopId: shop.id, shopUrl: shop.shopUrl, snapshot: { ...snapshot, items },
-                ...(partial ? { partial: true } : {}),
-                ...(confirmed.length ? { confirmedMissingOffers: confirmed } : {}),
-              });
-              if (result.failedCount || !Array.isArray(result.outcomes) || result.outcomes.length !== 1 || result.outcomes[0].shopId !== shop.id || !['updated', 'unchanged'].includes(result.outcomes[0].status)) throw new Error('推送结果未确认成功');
-            };
-            // LDXP sends standalone confirmations so removals can commit atomically.
-            const firstBatchSize = verifyLdxp ? 0 : MARKET16688_MISSING_LIMIT;
-            await send(snapshot.items, confirmedMissingOffers.slice(0, firstBatchSize));
-            for (let offset = firstBatchSize; offset < confirmedMissingOffers.length; offset += MARKET16688_MISSING_LIMIT) {
-              await send([], confirmedMissingOffers.slice(offset, offset + MARKET16688_MISSING_LIMIT));
-            }
-            stats.pushed++;
-          }
-        }
-        if (detailCheckInterrupted) {
-          stats.failed++;
-          console.warn(`[local-sync] ${shop.id}: ${sourceLabel} 下架复核尚未完成，未记录完成断点`);
+        const entry = { shop, snapshot, partial, verifyLdxp, confirmedMissingOffers, detailCheckInterrupted, sourceLabel, unchanged };
+        if (unchanged) {
+          stats.unchanged++;
+          finishShop(entry);
           continue;
         }
-        if (options.apply) { state.completed[shop.id] = shop.shopUrl; saveCheckpoint(options.checkpoint, state); }
-        console.log(`[local-sync] ${shop.id}: ${unchanged ? '未变化' : options.apply ? '已推送' : '有变化'}`);
+        stats.changed++;
+        if (!options.apply) { finishShop(entry); continue; }
+        // LDXP sends standalone confirmations so removals can commit atomically.
+        const firstBatchSize = verifyLdxp ? 0 : MARKET16688_MISSING_LIMIT;
+        const mainConfirmed = confirmedMissingOffers.slice(0, firstBatchSize);
+        // 服务端限制单次合计 1500 条商品，超出前先把已有的一波发出去。
+        const waveItems = wave.reduce((sum, item) => sum + item.snapshot.items.length, 0);
+        if (wave.length && waveItems + snapshot.items.length > BATCH_MAX_ITEMS) await flushWave(wave);
+        wave.push({
+          ...entry,
+          payload: {
+            shopId: shop.id, shopUrl: shop.shopUrl, ...(partial ? { partial: true } : {}),
+            snapshot: { ...snapshot, items: snapshot.items },
+            ...(mainConfirmed.length ? { confirmedMissingOffers: mainConfirmed } : {}),
+          },
+        });
+        if (wave.length >= batchLimit) await flushWave(wave);
       } catch (error) {
         const unavailable = error?.shopUnavailable;
         const closed = unavailable === 'closed';
@@ -310,6 +403,9 @@ export async function runSync(options, deps = {}) {
         console.warn(`[local-sync] ${shop.id}: 失败，未覆盖原数据：${message}`);
       }
     }
+    // 鉴权或限流熔断后不再补发缓冲，把这些店铺退回游标，交给未处理统计与下一轮续跑。
+    if (gate.isBlocked()) { cursor -= wave.length; wave.length = 0; return; }
+    await flushWave(wave);
   }
   await Promise.all(Array.from({ length: Math.min(options.concurrency, targets.length) }, worker));
   if (gate.isBlocked()) { stats.unprocessed = targets.length - cursor; console.warn(`[local-sync] 目标站鉴权或限流导致停止；未处理 ${targets.length - cursor} 家，请勿自动重试`); }
@@ -340,7 +436,7 @@ export async function main(onResult) {
   const options = parseArgs(process.argv.slice(2));
   if (options.explain) { console.log(JSON.stringify(describeWorkflow(), null, 2)); return; }
   if (options.help) {
-    console.log('本地采集并推送店铺快照（默认只预览）\n用法：npm run --silent sync:local -- [--explain] [--apply] [--delete-unavailable] [--verify-all-16688] [--resume] [--shop=店铺ID或地址末段] [--limit=数量] [--concurrency=1..8] [--interval-ms=100以上] [--shard=序号/总数] [--checkpoint=文件]\n配置：local-sync/config.env 或 API_BASE、INGEST_SECRET 环境变量；密钥也可使用项目 .dev.vars');
+    console.log('本地采集并推送店铺快照（默认只预览）\n用法：npm run --silent sync:local -- [--explain] [--apply] [--delete-unavailable] [--verify-all-16688] [--resume] [--shop=店铺ID或地址末段] [--limit=数量] [--concurrency=1..8] [--batch=1..5] [--interval-ms=100以上] [--shard=序号/总数] [--checkpoint=文件]\n配置：local-sync/config.env 或 API_BASE、INGEST_SECRET 环境变量；密钥也可使用项目 .dev.vars');
     return;
   }
   const config = loadConfig();
