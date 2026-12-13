@@ -389,18 +389,16 @@ export function shouldSkipLocalPush({
   return true;
 }
 
-async function fetchPagedGoodsBatchLocal(apiOrigin, token, goodsType, categoryId = "", firstPageCache = null, options = {}) {
+async function fetchPagedGoodsBatchLocal(apiOrigin, token, goodsType, categoryId = "", options = {}) {
   const maxPages = 200;
   const pageSize = 100;
-  const page1 =
-    firstPageCache ||
-    (await postJson(`${apiOrigin}/shopApi/Shop/goodsList`, {
-      token,
-      goods_type: goodsType,
-      ...(categoryId ? { category_id: categoryId } : {}),
-      page: 1, current: 1,
-      limit: pageSize, pageSize,
-    }, 1, options));
+  const page1 = await postJson(`${apiOrigin}/shopApi/Shop/goodsList`, {
+    token,
+    goods_type: goodsType,
+    ...(categoryId ? { category_id: categoryId } : {}),
+    page: 1, current: 1,
+    limit: pageSize, pageSize,
+  }, 1, options);
 
   if (page1.code !== 1 || !page1.data) {
     throw new Error(page1.msg || `goodsList 接口失败 (type=${goodsType}, code=${page1.code})`);
@@ -538,17 +536,12 @@ export async function fetchShopApiSnapshot(shop, options = {}) {
     throw error;
   }
   await options.onShopOpen?.();
-  const defaultCardPage1 = await postJson(`${apiOrigin}/shopApi/Shop/goodsList`, {
-    token, goods_type: "card", page: 1, current: 1, limit: 100, pageSize: 100,
-  }, 1, options);
-
   const info = infoRes.data;
   const typeEntries = resolveShopGoodsTypes(info);
   const allGoods = [];
 
   for (const { goodsType, expectedCount } of typeEntries) {
-    const cachedPage1 = goodsType === "card" ? defaultCardPage1 : null;
-    const goodsList = await fetchPagedGoodsBatchLocal(apiOrigin, token, goodsType, "", cachedPage1, options);
+    const goodsList = await fetchPagedGoodsBatchLocal(apiOrigin, token, goodsType, "", options);
     if (goodsList.length > 0) {
       allGoods.push(...goodsList);
       continue;
@@ -571,7 +564,7 @@ export async function fetchShopApiSnapshot(shop, options = {}) {
         const cid = typeof cat?.id === "number" || typeof cat?.id === "string" ? String(cat.id).trim() : "";
         if (!cid) throw new Error(`商品分类编号无效，无法确认空店 (type=${goodsType})`);
         await sleep(100);
-        const catGoods = await fetchPagedGoodsBatchLocal(apiOrigin, token, goodsType, cid, null, options);
+        const catGoods = await fetchPagedGoodsBatchLocal(apiOrigin, token, goodsType, cid, options);
         for (const g of catGoods) {
           allGoods.push({
             ...g,

@@ -16,7 +16,7 @@ const files = [
   'scripts/lib/syncTarget.mjs', 'scripts/lib/missingOffers.mjs', 'scripts/lib/syncLimits.mjs', 'public/stock-observation.mjs',
   'src/config/brand-rules.json', '.agents/skills/ldxp-local-sync/SKILL.md',
   '.agents/skills/ldxp-local-sync/agents/openai.yaml',
-  'tests/local-sync.node-check.mjs', 'tests/risk-retry.test.mjs', 'tests/workflow.test.mjs',
+  'tests/local-sync-batch.test.mjs', 'tests/local-sync.node-check.mjs', 'tests/risk-retry.test.mjs', 'tests/workflow.test.mjs',
   'tests/snapshot-parity.test.mjs', 'tests/sync-16688.test.mjs', 'tests/sync-runner.test.mjs',
 ];
 try {

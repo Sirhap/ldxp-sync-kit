@@ -116,3 +116,168 @@ test('--batch 参数校验在 1–上限之间', () => {
   assert.throws(() => parseArgs(['--apply', '--batch=0']), /批量推送数量必须为 1/);
   assert.throws(() => parseArgs([`--apply`, `--batch=${BATCH_SIZE + 1}`]), /批量推送数量必须为 1/);
 });
+
+test('并发采集共享批次，上一批未确认时能采集下一批，但不会并行推送或提前落断点', async (t) => {
+  const checkpoint = tempCheckpoint();
+  t.after(() => fs.rmSync(path.dirname(checkpoint), { recursive: true, force: true }));
+  const ids = Array.from({ length: 13 }, (_, i) => String(i));
+  const batches = [];
+  let active = 0, maxActive = 0, collectedWhileSending = 0;
+  const stats = await runSync(options(checkpoint, { concurrency: 3 }), {
+    load: async () => ({ shops: makeShops(ids), syncTimestampSupport: true }),
+    chooseStart: () => 0,
+    collect: async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      if (active) collectedWhileSending++;
+      return snapshot;
+    },
+    push: async () => assert.fail('不应降级'),
+    pushBatch: async entries => {
+      batches.push(entries.map(e => e.shopId));
+      maxActive = Math.max(maxActive, ++active);
+      await new Promise(resolve => setImmediate(resolve));
+      const state = JSON.parse(fs.readFileSync(checkpoint));
+      for (const entry of entries) assert.ok(!state.completed[entry.shopId]);
+      active--;
+      return batchResult(entries);
+    },
+  });
+  assert.equal(stats.pushed, ids.length);
+  assert.equal(stats.failed, 0);
+  assert.ok(collectedWhileSending > 0);
+  assert.equal(maxActive, 1);
+  assert.deepEqual(batches.map(batch => batch.length), [5, 5, 3]);
+  assert.deepEqual(batches.flat().sort(), ids.sort());
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(checkpoint)).completed).sort(), ids);
+});
+
+for (const status of [401, 403, 429]) {
+  test('批量推送被目标站拒绝时不降级、未发送批次不记断点 HTTP ' + status, async (t) => {
+    const checkpoint = tempCheckpoint();
+    t.after(() => fs.rmSync(path.dirname(checkpoint), { recursive: true, force: true }));
+    let calls = 0, singles = 0;
+    const stats = await runSync(options(checkpoint, { concurrency: 3 }), {
+      load: async () => ({ shops: makeShops(Array.from({ length: 18 }, (_, i) => String(i))) }),
+      chooseStart: () => 0,
+      collect: async () => snapshot,
+      pushBatch: async entries => {
+        calls++;
+        if (calls === 1) return batchResult(entries);
+        await new Promise(resolve => setImmediate(resolve));
+        throw Object.assign(new Error('拒绝'), { status });
+      },
+      push: async () => { singles++; },
+    });
+    assert.equal(calls, 2);
+    assert.equal(singles, 0);
+    assert.equal(stats.failed, 5);
+    assert.equal(stats.pushed, 5);
+    assert.equal(stats.unprocessed, 8);
+    assert.equal(Object.keys(JSON.parse(fs.readFileSync(checkpoint)).completed).length, 5);
+  });
+}
+
+test('超过商品预算时先发送已有批次，超大店独立推送', async (t) => {
+  const checkpoint = tempCheckpoint();
+  t.after(() => fs.rmSync(path.dirname(checkpoint), { recursive: true, force: true }));
+  const batches = [];
+  const stats = await runSync(options(checkpoint), {
+    load: async () => ({ shops: makeShops(['a','b','c','d']), syncTimestampSupport: true }),
+    chooseStart: () => 0,
+    collect: async shop => ({ ...snapshot, items: Array({ a: 401, b: 400, c: 801, d: 1 }[shop.id]).fill(snapshot.items[0]) }),
+    pushBatch: async entries => { batches.push(entries.map(entry => entry.shopId)); return batchResult(entries); },
+    push: async () => assert.fail('不应降级'),
+  });
+  assert.equal(stats.pushed, 4);
+  assert.deepEqual(batches, [['a'], ['b'], ['c'], ['d']]);
+});
+
+for (const fast of [false, true]) {
+  test(`连续源站风控只跳过受限店铺，后续正常店铺照常提交（fast=${fast}）`, async t => {
+    const checkpoint = tempCheckpoint();
+    t.after(() => fs.rmSync(path.dirname(checkpoint), { recursive: true, force: true }));
+    const delays = [], seen = [], sent = [];
+    const ids = ['a', 'b', 'c', 'd', 'e'];
+    const stats = await runSync(options(checkpoint, { fast }), {
+      load: async () => ({ shops: makeShops(ids) }),
+      chooseStart: () => 0,
+      gate: { isBlocked: () => false, cooldown: ms => delays.push(ms) },
+      collect: async shop => {
+        seen.push(shop.id);
+        if (shop.id === 'a' || shop.id === 'e') return snapshot;
+        throw Object.assign(new Error('HTTP 403'), { isRateLimited: true });
+      },
+      pushBatch: async entries => { sent.push(...entries.map(e => e.shopId)); return batchResult(entries); },
+      push: async () => assert.fail('不应降级'),
+    });
+    assert.deepEqual(delays, []);
+    assert.deepEqual(seen, ids);
+    assert.deepEqual(sent, ['a', 'e']);
+    assert.equal(stats.failed, 3);
+    assert.equal(stats.riskSkipped, 3);
+    assert.equal(stats.unprocessed, 0);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(checkpoint)).completed), ['a', 'e']);
+  });
+}
+
+test('加速模式下批量、降级和删除请求均按同一提交间隔串行调度', async t => {
+  const checkpoint = tempCheckpoint();
+  t.after(() => fs.rmSync(path.dirname(checkpoint), { recursive: true, force: true }));
+  let now = 0, active = 0, peak = 0;
+  const starts = [];
+  const submit = async () => {
+    starts.push(now);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    now += 80;
+    active--;
+  };
+  const stats = await runSync(options(checkpoint, { fast: true, concurrency: 2, batchSize: 2 }), {
+    writeClock: { now: () => now, sleep: async ms => { now += ms; }, random: () => starts.length % 2 ? 0.999999 : 0 },
+    load: async () => ({ shops: makeShops(['a','b','c','d','e']) }),
+    chooseStart: () => 0,
+    collect: async shop => {
+      if (shop.id === 'c') throw Object.assign(new Error('下架'), { shopUnavailable: 'not_found' });
+      return snapshot;
+    },
+    pushBatch: async entries => {
+      await submit();
+      if (entries.some(e => e.shopId === 'a')) throw new Error('network');
+      return batchResult(entries);
+    },
+    remove: async shop => { await submit(); return { deleted: true, shopId: shop.id }; },
+    push: async entry => { await submit(); return batchResult([entry]); },
+  });
+  assert.equal(stats.failed, 0);
+  assert.equal(stats.pushed, 4);
+  assert.equal(stats.deleted, 1);
+  assert.equal(peak, 1);
+  assert.deepEqual(starts, [0, 1000, 3000, 4000, 6000]);
+});
+
+test('目标拒绝在途批次时，排队等待的写入不会发出，未处理数量准确', async t => {
+  const checkpoint = tempCheckpoint();
+  t.after(() => fs.rmSync(path.dirname(checkpoint), { recursive: true, force: true }));
+  const sent = [];
+  const stats = await runSync(options(checkpoint, { fast: true, concurrency: 3, batchSize: 1 }), {
+    load: async () => ({ shops: makeShops(['a','b','c','d']) }),
+    chooseStart: () => 0,
+    collect: async shop => {
+      if (shop.id === 'b') {
+        await new Promise(resolve => setImmediate(resolve));
+        throw Object.assign(new Error('下架'), { shopUnavailable: 'not_found' });
+      }
+      return snapshot;
+    },
+    push: async entry => {
+      sent.push(entry.shopId);
+      await new Promise(resolve => setImmediate(resolve));
+      throw Object.assign(new Error('HTTP 429'), { status: 429 });
+    },
+    remove: async shop => { sent.push(shop.id); return { deleted: true, shopId: shop.id }; },
+  });
+  assert.deepEqual(sent, ['a']);
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.unprocessed, 3);
+  assert.deepEqual(JSON.parse(fs.readFileSync(checkpoint)).completed, {});
+});

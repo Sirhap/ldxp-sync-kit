@@ -637,3 +637,42 @@ test('确认店铺恢复营业后清除观察，即使后续采集商品失败',
   assert.deepEqual(order, ['open', 'goodsList']);
   assert.equal(stats.failed, 1);
 });
+
+test('--fast 全程保留 1～2 秒请求间隔，超过 100 家也不提速', async t => {
+  assert.equal(parseArgs(['--fast']).fast, true);
+  assert.throws(() => parseArgs(['--fast', '--interval-ms=500']), /不能同时指定/);
+  let now = 0;
+  const starts = [];
+  const targets = Array.from({ length: 110 }, (_, i) => ({ ...shops[0], id: String(i), shopUrl: 'https://example.test/shop/' + i }));
+  t.mock.method(globalThis, 'fetch', async url => {
+    starts.push(now);
+    if (url.endsWith('/info')) return Response.json({ code: 1, data: { card_count: 1 } });
+    return Response.json({ code: 1, data: { total: 1, list: [{ goods_key: 'one', name: 'Plus 月卡', price: 20 }] } });
+  });
+  const stats = await runSync(options('/tmp/unused', { fast: true }), {
+    load: async () => ({ shops: targets, syncTimestampSupport: true }), chooseStart: () => 0,
+    sourceClock: { now: () => now, sleep: async ms => { now += ms; }, random: () => starts.length % 2 ? 0.999999 : 0 },
+  });
+  assert.equal(stats.changed, 110);
+  assert.equal(starts.length, 220);
+  for (let i = 1; i < starts.length; i++) assert.equal(starts[i] - starts[i - 1], i % 2 ? 1000 : 2000);
+});
+
+test('仅有资源商品时不额外请求卡密，限流后跳过该店并继续下一家', async (t) => {
+  const kinds = [], delays = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const data = JSON.parse(init.body);
+    if (data.token === 'a') return new Response('busy', { status: 429, headers: { 'Retry-After': '5' } });
+    if (url.endsWith('/info')) return Response.json({ code: 1, data: { resource_count: 1 } });
+    kinds.push(data.goods_type);
+    return Response.json({ code: 1, data: { total: 1, list: [{ goods_key: 'one', name: 'Plus 月卡', price: 20 }] } });
+  });
+  const stats = await runSync(options('/tmp/unused', { fast: true }), {
+    load, chooseStart: () => 0,
+    gate: { isBlocked: () => false, before: async () => {}, cooldown: ms => delays.push(ms) },
+  });
+  assert.deepEqual(kinds, ['resource', 'resource']);
+  assert.deepEqual(delays, []);
+  assert.equal(stats.riskSkipped, 1);
+  assert.equal(stats.changed, 2);
+});

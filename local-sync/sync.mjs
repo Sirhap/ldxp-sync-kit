@@ -14,12 +14,10 @@ const syncDir = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(syncDir, '..');
 const defaultCheckpoint = path.join(root, 'output', 'local-sync-checkpoint.json');
 
-/**
- * 批量推送参数。服务端 /api/ingest 单次最多接受 5 家店铺、合计 1500 条商品，
- * 超过直接返回 400，因此批次上限取 5，商品条数留出安全余量。
- */
+// 兼容旧目标站，默认每批最多 5 家、800 件。超出商品预算的单店独立推送。
 export const BATCH_SIZE = 5;
 const BATCH_MAX_ITEMS = 800;
+const WRITE_CANCELLED = Symbol('target blocked');
 
 export function parseArgs(args) {
   const result = { apply: false, resume: false, deleteUnavailable: false, only16688: false, concurrency: 1, batchSize: BATCH_SIZE, intervalMs: null, shardIndex: 1, shardCount: 1, limit: 0, shops: [], checkpoint: defaultCheckpoint, checkpointExplicit: false };
@@ -27,6 +25,7 @@ export function parseArgs(args) {
     if (arg === '--apply') result.apply = true;
     else if (arg === '--delete-unavailable') result.deleteUnavailable = true;
     else if (arg === '--verify-all-16688') result.only16688 = true;
+    else if (arg === '--fast') result.fast = true;
     else if (arg === '--resume') result.resume = true;
     else if (arg === '--help' || arg === '-h') result.help = true;
     else if (arg === '--explain') result.explain = true;
@@ -43,6 +42,7 @@ export function parseArgs(args) {
     else if (arg.startsWith('--limit=')) result.limit = Number(arg.slice(8));
     else throw new Error(`未知参数: ${arg}`);
   }
+  if (result.fast && result.intervalMs !== null) throw new Error('--fast 和 --interval-ms 不能同时指定');
   if (!Number.isInteger(result.concurrency) || result.concurrency < 1 || result.concurrency > 8) throw new Error('并发数必须为 1–8');
   if (!Number.isInteger(result.batchSize) || result.batchSize < 1 || result.batchSize > BATCH_SIZE) throw new Error(`批量推送数量必须为 1–${BATCH_SIZE}`);
   if (result.intervalMs !== null && (!Number.isInteger(result.intervalMs) || result.intervalMs < 100)) throw new Error('请求间隔至少为 100 毫秒');
@@ -91,7 +91,7 @@ export function shardForShop(shopId, total) {
   return crypto.createHash('sha256').update(String(shopId)).digest().readUInt32BE(0) % total + 1;
 }
 
-/** 为整个进程的源站请求串行调度，发现风控后阻止后续请求。 */
+/** All collectors and detail checks share one schedule, even in fast mode. */
 export function createRequestGate(intervalMs = 1000, { maxIntervalMs = 2000, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), random = Math.random, now = Date.now } = {}) {
   if (!Number.isInteger(intervalMs) || intervalMs < 100 || !Number.isInteger(maxIntervalMs) || maxIntervalMs < intervalMs) throw new Error("请求间隔范围无效：最小值至少 100 毫秒，最大值不能小于最小值");
   let queue = Promise.resolve();
@@ -114,6 +114,31 @@ export function createRequestGate(intervalMs = 1000, { maxIntervalMs = 2000, sle
   };
 }
 
+/**
+ * Serialize target mutations separately from source reads. Even when a backlog
+ * builds up, a new send cannot start until the last response and its rate check.
+ */
+function createTargetWriter(gate, pace) {
+  let tail = Promise.resolve();
+  return (operation, ...args) => {
+    if (!pace) return operation(...args);
+    const task = tail.then(async () => {
+      if (gate.isBlocked()) throw WRITE_CANCELLED;
+      await pace.before();
+      if (gate.isBlocked()) throw WRITE_CANCELLED;
+      try {
+        return await operation(...args);
+      } catch (error) {
+        if ([401, 403, 429].includes(error?.status)) gate.block();
+        throw error;
+      }
+    });
+    // The caller handles the actual error. Keep the queue usable for nonfatal failures.
+    tail = task.catch(() => {});
+    return task;
+  };
+}
+
 function sameStorefront(left, right) {
   if (left === right) return true;
   const marketKey = market16688ShopKey(left);
@@ -126,7 +151,10 @@ export async function runSync(options, deps = {}) {
   const load = deps.load || jsonFetch;
   const minInterval = options.intervalMs ?? options.intervalMinMs ?? 1000;
   const maxInterval = options.intervalMs != null ? options.intervalMs + 1000 : options.intervalMaxMs ?? 2000;
-  const gate = deps.gate || createRequestGate(minInterval, { maxIntervalMs: maxInterval });
+  const gate = deps.gate || createRequestGate(minInterval, { ...deps.sourceClock, maxIntervalMs: maxInterval });
+  const write = createTargetWriter(gate, options.fast
+    ? createRequestGate(minInterval, { ...deps.writeClock, maxIntervalMs: maxInterval })
+    : null);
   const is16688 = (shop) => Boolean(market16688ShopKey(shop.shopUrl));
   const isPartialAdapter = shop => is16688(shop) || shop.adapterType === 'ka123_api';
   const remove = deps.remove || ((shop) => jsonFetch(`${base}/api/admin/shops/${encodeURIComponent(shop.id)}`, { method: 'DELETE', headers: { Authorization: `Bearer ${options.secret}` } }));
@@ -147,12 +175,16 @@ export async function runSync(options, deps = {}) {
   const readHeaders = options.secret ? { Authorization: `Bearer ${options.secret}` } : undefined;
   const data = await load(`${base}/api/shops?fields=sync`, { headers: readHeaders });
   if (!Array.isArray(data.shops)) throw new Error('同步清单格式不正确');
-  const observeClosure = deps.observeClosure || ((shop, state, allowDelete = false) =>
+  const sendClosure = deps.observeClosure || ((shop, state, allowDelete = false) =>
     jsonFetch(`${base}/api/admin/shops/${encodeURIComponent(shop.id)}/closure`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${options.secret}` },
       body: JSON.stringify({ shopUrl: shop.shopUrl, state, allowDelete }),
     }));
+  function observeClosure(...args) {
+    if (gate.isBlocked()) throw new Error('目标站已停止接收同步');
+    return write(sendClosure, ...args);
+  }
   const collect = deps.collect || ((shop) => (is16688(shop) ? fetch16688Snapshot : shop.adapterType === 'ka123_api' ? fetchKa123Snapshot : fetchShopApiSnapshot)(shop, {
     requestGate: gate, allowChallengeSolve: false, skipRiskRetry: true, allowEmptyMarket16688: true,
     onShopOpen: options.apply && data.shopClosureGraceSupport && shop.closedSince
@@ -207,18 +239,24 @@ export async function runSync(options, deps = {}) {
   let cursor = 0;
   console.log(`[local-sync] ${options.apply ? '执行推送' : '预览（不会写入）'}：${targets.length} 家，分片 ${shardIndex}/${shardCount}，并发 ${options.concurrency}，批量 ${pushBatch ? batchLimit : 1} 家/请求，请求间隔 ${minInterval}～${maxInterval}ms，目标 ${base}`);
 
-  // 每个 worker 维护自己的一波待推快照：采集本身受源站限速（默认 1–2 秒/店），
-  // 攒满 batchLimit 家再发一次请求，循环结束时冲刷尾部，避免尾部店铺被无限挂起。
-  // 断点一律在对应批次确认成功后才写入，崩溃后 --resume 不会把未送达的店铺当成已完成。
+  // All workers share one bounded batch and at most one in-flight main push.
+  const wave = [];
+  let waveItems = 0;
+  let sending = Promise.resolve();
+  let queue = Promise.resolve();
+  let writeError;
 
   /** 推送成功后落断点并输出单店结果。 */
-  function finishShop(entry) {
+  function finishShop(entry, save = true) {
     if (entry.detailCheckInterrupted) {
       stats.failed++;
       console.warn(`[local-sync] ${entry.shop.id}: ${entry.sourceLabel} 下架复核尚未完成，未记录完成断点`);
       return;
     }
-    if (options.apply) { state.completed[entry.shop.id] = entry.shop.shopUrl; saveCheckpoint(options.checkpoint, state); }
+    if (options.apply) {
+      state.completed[entry.shop.id] = entry.shop.shopUrl;
+      if (save) saveCheckpoint(options.checkpoint, state);
+    }
     console.log(`[local-sync] ${entry.shop.id}: ${entry.unchanged ? '未变化' : options.apply ? '已推送' : '有变化'}`);
   }
 
@@ -235,60 +273,87 @@ export async function runSync(options, deps = {}) {
   /** 主快照确认成功后，补发该店剩余的下架确认批次（必须单独成批以保证删除原子性）。 */
   async function completePush(entry) {
     const firstBatchSize = entry.verifyLdxp ? 0 : MARKET16688_MISSING_LIMIT;
-    try {
-      for (let offset = firstBatchSize; offset < entry.confirmedMissingOffers.length; offset += MARKET16688_MISSING_LIMIT) {
-        const chunk = entry.confirmedMissingOffers.slice(offset, offset + MARKET16688_MISSING_LIMIT);
-        const outcome = pickOutcome(await push({
-          shopId: entry.shop.id, shopUrl: entry.shop.shopUrl, ...(entry.partial ? { partial: true } : {}),
-          snapshot: { ...entry.snapshot, items: [] },
-          confirmedMissingOffers: chunk,
-        }), entry.shop.id);
-        if (!outcome) throw new Error('推送结果未确认成功');
-      }
-    } catch (error) {
-      failShop(entry, error);
-      return;
+    for (let offset = firstBatchSize; offset < entry.confirmedMissingOffers.length; offset += MARKET16688_MISSING_LIMIT) {
+      if (gate.isBlocked()) { stats.unprocessed++; return; }
+      const chunk = entry.confirmedMissingOffers.slice(offset, offset + MARKET16688_MISSING_LIMIT);
+      const outcome = pickOutcome(await write(push, {
+        shopId: entry.shop.id, shopUrl: entry.shop.shopUrl, ...(entry.partial ? { partial: true } : {}),
+        snapshot: { ...entry.snapshot, items: [] },
+        confirmedMissingOffers: chunk,
+      }), entry.shop.id);
+      if (!outcome) throw new Error('推送结果未确认成功');
     }
     stats.pushed++;
-    finishShop(entry);
+    finishShop(entry, false);
   }
 
-  /** 冲刷一波待推快照；整批请求失败时逐店重试，避免一家店连坐同批其他店铺。 */
-  async function flushWave(wave) {
-    if (!wave.length) return;
-    const batch = wave.splice(0, wave.length);
-    let result = null;
-    let batchError = null;
+  /** Only retry ambiguous transport failures. Auth and throttling stop all new writes. */
+  async function flushWave(batch) {
+    let result;
+    let retrySingles = !pushBatch;
     if (pushBatch) {
-      try { result = await pushBatch(batch.map((entry) => entry.payload)); }
-      catch (error) { batchError = error; }
-    }
-    for (const entry of batch) {
-      let outcome = null;
-      let failure = null;
-      if (pushBatch && !batchError) {
-        outcome = pickOutcome(result, entry.shop.id);
-        if (!outcome) failure = new Error('推送结果未确认成功');
-      } else {
-        try {
-          outcome = pickOutcome(await push(entry.payload), entry.shop.id);
-          if (!outcome) failure = new Error('推送结果未确认成功');
-        } catch (error) {
-          failure = error;
+      try {
+        result = await write(pushBatch, batch.map(entry => entry.payload));
+      } catch (error) {
+        if (error === WRITE_CANCELLED) { stats.unprocessed += batch.length; return; }
+        if ([401, 403, 429].includes(error?.status)) {
+          for (const entry of batch) failShop(entry, error);
+          return;
         }
+        retrySingles = true;
       }
-      if (failure) { failShop(entry, failure); continue; }
-      await completePush(entry);
     }
+    let acknowledged = false;
+    for (const entry of batch) {
+      if (retrySingles && gate.isBlocked()) { stats.unprocessed++; continue; }
+      try {
+        const response = retrySingles ? await write(push, entry.payload) : result;
+        if (!pickOutcome(response, entry.shop.id)) throw new Error('推送结果未确认成功');
+        await completePush(entry);
+        if (Object.hasOwn(state.completed, entry.shop.id)) acknowledged = true;
+      } catch (error) {
+        if (error === WRITE_CANCELLED) stats.unprocessed++;
+        else failShop(entry, error);
+      }
+    }
+    // Only acknowledged entries are in state. Persist the whole batch atomically.
+    if (acknowledged) saveCheckpoint(options.checkpoint, state);
+  }
+
+  /** Wait for the previous send only when another full batch is ready. */
+  async function dispatch() {
+    if (!wave.length) return;
+    await sending;
+    if (gate.isBlocked()) {
+      stats.unprocessed += wave.length;
+      wave.length = 0;
+    } else {
+      sending = flushWave(wave.splice(0)).catch(error => {
+        writeError = error;
+        gate.block();
+      });
+    }
+    waveItems = 0;
+  }
+
+  function enqueue(entry) {
+    queue = queue.then(async () => {
+      if (waveItems + entry.snapshot.items.length > BATCH_MAX_ITEMS) await dispatch();
+      if (gate.isBlocked()) { stats.unprocessed++; return; }
+      wave.push(entry);
+      waveItems += entry.snapshot.items.length;
+      if (wave.length >= batchLimit || waveItems >= BATCH_MAX_ITEMS) await dispatch();
+    });
+    return queue;
   }
 
   async function worker() {
-    const wave = [];
     while (cursor < targets.length && !gate.isBlocked()) {
       const shop = targets[cursor++];
       if (options.resume && sameStorefront(state.completed[shop.id], shop.shopUrl)) { stats.resumed++; continue; }
       try {
         const snapshot = await collect(shop);
+        if (gate.isBlocked()) { stats.unprocessed++; return; }
         const partial = isPartialAdapter(shop) || snapshot.items.length > maxSnapshotItems;
         const verify16688 = is16688(shop) && data.market16688RemovalSupport;
         const verifyLdxp = partial && !isPartialAdapter(shop) && ldxpShopKey(shop.shopUrl) && data.ldxpRemovalSupport;
@@ -330,7 +395,9 @@ export async function runSync(options, deps = {}) {
             console.warn(`[local-sync] ${shop.id}: 源站列表完整性未确认，按部分同步保留其余商品`);
           }
         }
-        const unchanged = !partial && shouldSkipLocalPush({
+        // The target needs a timestamp even for identical content. Avoid sorting
+        // and hashing up to 5000 items when the hash cannot suppress a push.
+        const unchanged = !partial && !data.syncTimestampSupport && shouldSkipLocalPush({
           shop, snapshot, localHash: computeSnapshotHash(snapshot),
           descriptionPersistence: data.descriptionPersistence, stockObservationSupport: data.stockObservationSupport,
           syncTimestampSupport: data.syncTimestampSupport,
@@ -346,10 +413,7 @@ export async function runSync(options, deps = {}) {
         // LDXP sends standalone confirmations so removals can commit atomically.
         const firstBatchSize = verifyLdxp ? 0 : MARKET16688_MISSING_LIMIT;
         const mainConfirmed = confirmedMissingOffers.slice(0, firstBatchSize);
-        // 服务端限制单次合计 1500 条商品，超出前先把已有的一波发出去。
-        const waveItems = wave.reduce((sum, item) => sum + item.snapshot.items.length, 0);
-        if (wave.length && waveItems + snapshot.items.length > BATCH_MAX_ITEMS) await flushWave(wave);
-        wave.push({
+        await enqueue({
           ...entry,
           payload: {
             shopId: shop.id, shopUrl: shop.shopUrl, ...(partial ? { partial: true } : {}),
@@ -357,8 +421,8 @@ export async function runSync(options, deps = {}) {
             ...(mainConfirmed.length ? { confirmedMissingOffers: mainConfirmed } : {}),
           },
         });
-        if (wave.length >= batchLimit) await flushWave(wave);
       } catch (error) {
+        if (error === WRITE_CANCELLED || (gate.isBlocked() && !error?.status)) { stats.unprocessed++; return; }
         const unavailable = error?.shopUnavailable;
         const closed = unavailable === 'closed';
         if (closed && (!options.apply || !data.shopClosureGraceSupport)) {
@@ -370,7 +434,7 @@ export async function runSync(options, deps = {}) {
         if (options.apply && (closed || ['not_found', 'empty', 'banned'].includes(unavailable))) {
           try {
             const allowDelete = is16688(shop) || options.deleteUnavailable === true;
-            const result = closed ? await observeClosure(shop, 'closed', allowDelete) : await remove(shop);
+            const result = closed ? await observeClosure(shop, 'closed', allowDelete) : await write(remove, shop);
             if (closed && result?.shopId === shop.id && result.deleted === false && ['closed', 'retained'].includes(result.state)) {
               stats.closedPending++;
               const deadline = allowDelete && result.deleteNotBefore ? `，最早删除时间 ${result.deleteNotBefore}` : '';
@@ -382,6 +446,7 @@ export async function runSync(options, deps = {}) {
             console.log(`[local-sync] ${shop.id}: 源站店铺不可用，已删除`);
             continue;
           } catch (deleteError) {
+            if (deleteError === WRITE_CANCELLED) { stats.unprocessed++; return; }
             if (deleteError?.shopNotFound) {
               stats.alreadyAbsent++; state.completed[shop.id] = shop.shopUrl; saveCheckpoint(options.checkpoint, state);
               console.log(`[local-sync] ${shop.id}: 目标店铺已不存在，无需重复删除`); continue;
@@ -403,12 +468,15 @@ export async function runSync(options, deps = {}) {
         console.warn(`[local-sync] ${shop.id}: 失败，未覆盖原数据：${message}`);
       }
     }
-    // 鉴权或限流熔断后不再补发缓冲，把这些店铺退回游标，交给未处理统计与下一轮续跑。
-    if (gate.isBlocked()) { cursor -= wave.length; wave.length = 0; return; }
-    await flushWave(wave);
   }
   await Promise.all(Array.from({ length: Math.min(options.concurrency, targets.length) }, worker));
-  if (gate.isBlocked()) { stats.unprocessed = targets.length - cursor; console.warn(`[local-sync] 目标站鉴权或限流导致停止；未处理 ${targets.length - cursor} 家，请勿自动重试`); }
+  await dispatch();
+  await sending;
+  if (writeError) throw writeError;
+  if (gate.isBlocked()) {
+    stats.unprocessed += targets.length - cursor;
+    console.warn(`[local-sync] 目标站鉴权或限流导致停止；未处理 ${stats.unprocessed} 家，请勿自动重试`);
+  }
   console.log(`[local-sync] 结果 ${JSON.stringify(stats)}`);
   return stats;
 }
@@ -425,7 +493,7 @@ export function describeWorkflow() {
       delete: '使用 --apply 时，源站明确报告店铺不存在、商家封禁，或完整校验后无可收录商品时，会调用目标 API 的店铺删除接口。首次确认打烊后满 7 天且复查仍打烊才删除；其他平台关闭交易还需 --delete-unavailable。',
     },
     deletion: '删除会同时删除目标站的店铺、商品报价和历史快照；店铺明确不存在或被封禁可按源站单次响应判断；商品总数与列表冲突时会核对分类列表。打烊观察由目标站保存，确认恢复营业后清除。请求风控和普通网络失败不会触发删除。',
-    rate: '默认单并发、随机间隔 1～2 秒；单店触发风控立即跳过并继续下一家，目标站鉴权失败或限流则停止。多进程不共享限速。',
+    rate: '默认单并发，源站请求间隔 1～2 秒。--fast 沿用配置，采集和提交分别限速，不缩短间隔。单店触发源站风控立即跳过并继续下一家。目标站鉴权失败或限流时停止。多进程不共享限速。',
     defaults: '默认只预览，不写入；仅显式 --apply 才会写入或删除。脚本不会自行设置定时任务。',
     audit: '开源代码和凭据均需使用者自行确认；不要将密钥写入仓库、日志或提示词。',
   };
@@ -436,12 +504,12 @@ export async function main(onResult) {
   const options = parseArgs(process.argv.slice(2));
   if (options.explain) { console.log(JSON.stringify(describeWorkflow(), null, 2)); return; }
   if (options.help) {
-    console.log('本地采集并推送店铺快照（默认只预览）\n用法：npm run --silent sync:local -- [--explain] [--apply] [--delete-unavailable] [--verify-all-16688] [--resume] [--shop=店铺ID或地址末段] [--limit=数量] [--concurrency=1..8] [--batch=1..5] [--interval-ms=100以上] [--shard=序号/总数] [--checkpoint=文件]\n配置：local-sync/config.env 或 API_BASE、INGEST_SECRET 环境变量；密钥也可使用项目 .dev.vars');
+    console.log('本地采集并推送店铺快照（默认只预览）\n用法：npm run --silent sync:local -- [--explain] [--apply] [--delete-unavailable] [--verify-all-16688] [--resume] [--shop=店铺ID或地址末段] [--limit=数量] [--concurrency=1..8] [--batch=1..5] [--fast | --interval-ms=100以上] [--shard=序号/总数] [--checkpoint=文件]\n配置：local-sync/config.env 或 API_BASE、INGEST_SECRET 环境变量；密钥也可使用项目 .dev.vars');
     return;
   }
   const config = loadConfig();
   const result = await runSync({ ...options, apiBase: config.apiBase, intervalMinMs: config.intervalMinMs, intervalMaxMs: config.intervalMaxMs, secret: config.secret });
   onResult?.(result);
-  if (result.failed) process.exitCode = 1;
+  if (result.failed || result.unprocessed) process.exitCode = 1;
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main().catch((error) => { console.error(`[local-sync] ${error.message}`); process.exitCode = 1; });
