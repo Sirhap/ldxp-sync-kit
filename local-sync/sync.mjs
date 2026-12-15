@@ -74,7 +74,8 @@ function saveCheckpoint(file, state) {
 }
 
 async function jsonFetch(url, options = {}) {
-  const response = await fetch(url, { ...options, signal: AbortSignal.timeout(30000), redirect: 'error' });
+  const { timeoutMs = 30000, ...init } = options;
+  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
   if (!response.ok) {
     const error = new Error(`HTTP ${response.status}`); error.status = response.status;
     if ((response.headers.get('content-type') || '').includes('application/json')) {
@@ -171,9 +172,17 @@ export async function runSync(options, deps = {}) {
     if (matches.length !== 1) return null;
     return ['updated', 'unchanged'].includes(matches[0].status) ? matches[0] : null;
   }
-  if (options.apply && !options.secret && !deps.push) throw new Error('缺少 INGEST_SECRET：请配置 local-sync/config.env、环境变量或项目 .dev.vars');
+  if (options.apply && !options.secret && !deps.push && !deps.pullStructured) throw new Error('缺少 INGEST_SECRET：请配置 local-sync/config.env、环境变量或项目 .dev.vars');
   const readHeaders = options.secret ? { Authorization: `Bearer ${options.secret}` } : undefined;
-  const data = await load(`${base}/api/shops?fields=sync`, { headers: readHeaders });
+  const data = await load(`${base}/api/shops?fields=sync&collector=structured-v1`, { headers: readHeaders });
+  const pullStructured = deps.pullStructured || ((shop, apply) => jsonFetch(
+    apply ? `${base}/api/sync` : `${base}/api/admin/shops/probe`, {
+      method: 'POST',
+      headers: { ...readHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify(apply ? { shopId: shop.id, source: 'structured-v1' } : { shopUrl: shop.shopUrl }),
+      timeoutMs: 60000,
+    },
+  ));
   if (!Array.isArray(data.shops)) throw new Error('同步清单格式不正确');
   const sendClosure = deps.observeClosure || ((shop, state, allowDelete = false) =>
     jsonFetch(`${base}/api/admin/shops/${encodeURIComponent(shop.id)}/closure`, {
@@ -198,7 +207,8 @@ export async function runSync(options, deps = {}) {
     throw new Error('目标站不支持 16688 商品下架确认');
   }
   let targets = options.only16688 ? data.shops.filter(is16688) :
-    data.shops.filter(s => is16688(s) || (s.syncSupported && ['push_ingest', 'shop_api', 'ka123_api'].includes(s.adapterType)));
+    data.shops.filter(s => s.collectionMode === 'structured_feed' || is16688(s) ||
+      (s.syncSupported && ['push_ingest', 'shop_api', 'ka123_api'].includes(s.adapterType)));
   if (options.shops.length) {
     const wanted = new Set(options.shops);
     targets = targets.filter(s => wanted.has(s.id) || wanted.has(new URL(s.shopUrl).pathname.split('/').filter(Boolean).at(-1)) ||
@@ -351,6 +361,38 @@ export async function runSync(options, deps = {}) {
     while (cursor < targets.length && !gate.isBlocked()) {
       const shop = targets[cursor++];
       if (options.resume && sameStorefront(state.completed[shop.id], shop.shopUrl)) { stats.resumed++; continue; }
+      if (shop.collectionMode === 'structured_feed') {
+        // Never scrape, remove, hash or push an old snapshot for an advertised source;
+        // a timeout or unsupported server must leave its latest verified prices intact.
+        try {
+          if (!options.apply) {
+            await gate.before();
+            const result = await pullStructured(shop, false);
+            if (result?.dryRun !== true || result?.ok !== true ||
+                !['items.v2', 'bigejia.v1'].includes(result.feedFormat) || !(result.validItemCount > 0)) {
+              throw new Error('报价源只读校验未通过');
+            }
+            console.log(`[local-sync] ${shop.id}: ${result.feedFormat} 只读试采 ${result.validItemCount} 件`);
+          } else {
+            const result = await write(pullStructured, shop, true);
+            const outcome = pickOutcome(result, shop.id);
+            if (!outcome || outcome.collectorPath !== 'structured-v1' ||
+                !['items.v2', 'bigejia.v1'].includes(outcome.feedFormat) || !(outcome.observedCount > 0)) {
+              throw new Error('服务器未确认结构化同步成功');
+            }
+            if (outcome.status === 'unchanged') stats.unchanged++;
+            else stats.changed++;
+            stats.pushed++;
+            state.completed[shop.id] = shop.shopUrl;
+            saveCheckpoint(options.checkpoint, state);
+            console.log(`[local-sync] ${shop.id}: ${outcome.feedFormat} 服务器核实 ${outcome.observedCount} 件`);
+          }
+        } catch (error) {
+          if (error === WRITE_CANCELLED) { stats.unprocessed++; return; }
+          failShop({ shop }, error);
+        }
+        continue;
+      }
       try {
         const snapshot = await collect(shop);
         if (gate.isBlocked()) { stats.unprocessed++; return; }
@@ -487,7 +529,7 @@ export function describeWorkflow() {
     mode: '仅说明，不访问网络、不读取密钥、不修改数据',
     credentials: 'INGEST_SECRET 只用于配置的目标 API 地址的 Bearer 鉴权；不向店铺源站发送。目标站整店报价读取需要密钥，读取旧报价做下架复核时预览也需要。',
     destinations: {
-      catalog: '从目标 API 的 /api/shops?fields=sync 获取店铺地址及摘要。',
+      catalog: '从目标 API 的 /api/shops?fields=sync 获取店铺地址及摘要；支持结构化报价模式的店铺由目标服务器采集。',
       source: '从各店铺 URL 指向的源站请求店铺信息和商品列表；pay.ldxp.cn 对应 wzyp.cn。16688 和 LDXP 大店部分同步会逐条复核完整采集结果中缺失的旧报价，每次最多推送 12 条确认。--verify-all-16688 只筛选 16688 店铺。仅源站明确回复商品未上架、已下架或不存在才提交下架确认。',
       push: '使用 --apply 时向目标 API 的 /api/ingest 推送变化快照。',
       delete: '使用 --apply 时，源站明确报告店铺不存在、商家封禁，或完整校验后无可收录商品时，会调用目标 API 的店铺删除接口。首次确认打烊后满 7 天且复查仍打烊才删除；其他平台关闭交易还需 --delete-unavailable。',

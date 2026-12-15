@@ -687,7 +687,7 @@ async function main() {
   }
 
   console.log(`[push-sync] 拉取待推送店铺清单: ${apiBase}/api/shops?fields=sync`);
-  const shopsRes = await fetch(`${apiBase}/api/shops?fields=sync`, {
+  const shopsRes = await fetch(`${apiBase}/api/shops?fields=sync&collector=structured-v1`, {
     signal: AbortSignal.timeout(15000),
     redirect: "error",
     headers: { Authorization: `Bearer ${ingestSecret}` },
@@ -699,8 +699,8 @@ async function main() {
 
   const allTargets = shops.filter(
     (s) =>
-      s.syncSupported &&
-      (s.adapterType === "push_ingest" || s.adapterType === "shop_api"),
+      s.collectionMode === "structured_feed" || (s.syncSupported &&
+      (s.adapterType === "push_ingest" || s.adapterType === "shop_api")),
   );
   const sliced = limit > 0 ? allTargets.slice(offset, offset + limit) : allTargets.slice(offset);
 
@@ -772,6 +772,30 @@ async function main() {
       }
 
       const shop = sliced[myIdx];
+      if (shop.collectionMode === "structured_feed") {
+        try {
+          const response = await fetch(`${apiBase}/api/sync`, {
+            method: "POST", signal: AbortSignal.timeout(60000), redirect: "error",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${ingestSecret}` },
+            body: JSON.stringify({ shopId: shop.id, source: "structured-v1" }),
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const result = await response.json();
+          const outcome = result?.outcomes?.length === 1 && result.outcomes[0];
+          if (outcome?.shopId !== shop.id || outcome.collectorPath !== "structured-v1" ||
+              !["items.v2", "bigejia.v1"].includes(outcome.feedFormat) ||
+              !["updated", "unchanged"].includes(outcome.status) || !(outcome.observedCount > 0)) {
+            throw new Error("服务器未确认结构化同步成功");
+          }
+          totalUpdated += result.updatedCount || 0;
+          totalD1Writes += result.estimatedD1Writes || 0;
+        } catch (error) {
+          totalFailed += 1;
+          console.warn(`[push-sync] ${shop.id}: 结构化报价同步失败，未回退旧数据：${error.message}`);
+        }
+        processed += 1;
+        continue;
+      }
       let targetOrigin = "";
       try {
         targetOrigin = parseShopApiTarget(shop.shopUrl).apiOrigin;

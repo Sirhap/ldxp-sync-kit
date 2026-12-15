@@ -83,7 +83,7 @@ test('整店报价拒绝鉴权时停止本轮并保留已有数据', async () =>
     load: async (url, init) => {
       requested.push(url);
       assert.equal(init.headers.Authorization, `Bearer ${secret}`);
-      if (url.endsWith('/api/shops?fields=sync')) {
+      if (new URL(url).pathname === '/api/shops' && new URL(url).searchParams.get('fields') === 'sync') {
         return { shops: [target, shops[0]], partialSnapshotSupport: true, market16688RemovalSupport: true };
       }
       throw Object.assign(new Error('HTTP 401'), { status: 401 });
@@ -447,7 +447,7 @@ test('16688 只推送详情确认不存在的旧报价，限流时停止复核',
   const deps = {
     gate: { before: async () => { requestsBefore++; }, isBlocked: () => false },
     load: async (url, request) => {
-      if (url.endsWith('?fields=sync')) return { shops: [shop], partialSnapshotSupport: true, market16688RemovalSupport: true };
+      if (new URL(url).searchParams.get('fields') === 'sync') return { shops: [shop], partialSnapshotSupport: true, market16688RemovalSupport: true };
       assert.match(url, /\/api\/shops\/aimart\/products$/);
       assert.equal(request.cache, 'no-store');
       return { shop: { id: shop.id, productItems: [observed, absent, stillExists, limited, unchecked]
@@ -490,7 +490,7 @@ test('普通同步默认复核第 12 条以后的报价，并分批推送 16688 
   const deps = {
     gate: { before: async () => {}, isBlocked: () => false },
     load: async (url, request) => {
-      if (url.endsWith('?fields=sync')) return { shops: [shop, shops[0]], partialSnapshotSupport: true, market16688RemovalSupport: true };
+      if (new URL(url).searchParams.get('fields') === 'sync') return { shops: [shop, shops[0]], partialSnapshotSupport: true, market16688RemovalSupport: true };
       assert.equal(request.headers.Authorization, 'Bearer test-key');
       return { shop: { id: shop.id, productItems } };
     },
@@ -553,7 +553,7 @@ test('LDXP 大店只复核完整采集结果里缺失的旧报价，并保留限
   const entries = [];
   const stats = await runSync(options(checkpoint, { apply: true }), {
     gate: { before: async () => {}, isBlocked: () => false },
-    load: async url => url.endsWith('?fields=sync')
+    load: async url => new URL(url).searchParams.get('fields') === 'sync'
       ? { shops: [shop], partialSnapshotSupport: true, ldxpRemovalSupport: true }
       : { shop: { id: shop.id, productItems: keys.map(key => ({ id: `${shop.id}:${key}`, updatedAt, lastSyncedAt })) } },
     collect: async () => ({ ...snapshot, items }),

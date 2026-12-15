@@ -281,3 +281,56 @@ test('目标拒绝在途批次时，排队等待的写入不会发出，未处�
   assert.equal(stats.unprocessed, 3);
   assert.deepEqual(JSON.parse(fs.readFileSync(checkpoint)).completed, {});
 });
+
+test('结构化旗舰店由服务器同步：成功按店保存断点，失败不回落到旧抓取或删除', async () => {
+  const checkpoint = tempCheckpoint();
+  const stores = makeShops(['a', 'b', 'c']);
+  for (const row of stores.slice(0, 2)) {
+    row.collectionMode = 'structured_feed';
+    row.syncSupported = false;
+    row.adapterType = 'manual';
+  }
+  const pulled = [];
+  const stats = await runSync(options(checkpoint), {
+    load: async (url) => {
+      assert.equal(new URL(url).searchParams.get('collector'), 'structured-v1');
+      return { shops: stores };
+    },
+    chooseStart: () => 0,
+    collect: async row => {
+      assert.equal(row.id, 'c', '受控门店不再访问旧的源站');
+      return snapshot;
+    },
+    pullStructured: async (row, apply) => {
+      assert.equal(apply, true);
+      pulled.push(row.id);
+      if (row.id === 'b') return { outcomes: [{ shopId: 'WRONG', status: 'updated', collectorPath: 'structured-v1', feedFormat: 'items.v2', observedCount: 1 }] };
+      return { outcomes: [{ shopId: 'a', status: 'updated', collectorPath: 'structured-v1', feedFormat: 'items.v2', observedCount: 1 }] };
+    },
+    push: async entry => {
+      assert.equal(entry.shopId, 'c');
+      return batchResult([entry]);
+    },
+    remove: async () => assert.fail('结构化同步失败不得删除店铺'),
+  });
+  assert.deepEqual(pulled, ['a', 'b']);
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.pushed, 2);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(checkpoint, 'utf8')).completed), ['a', 'c']);
+});
+
+test('不带 apply 的结构化门店照常走只读试采，不写断点', async () => {
+  const checkpoint = tempCheckpoint();
+  const stats = await runSync(options(checkpoint, { apply: false }), {
+    load: async () => ({ shops: [{ ...makeShops(['a'])[0], collectionMode: 'structured_feed' }] }),
+    collect: async () => assert.fail('不调用旧源'),
+    push: async () => assert.fail('不写库'),
+    pullStructured: async (_row, apply) => {
+      assert.equal(apply, false);
+      return { ok: true, dryRun: true, feedFormat: 'items.v2', validItemCount: 12 };
+    },
+  });
+  assert.equal(stats.failed, 0);
+  assert.equal(stats.pushed, 0);
+  assert(!fs.existsSync(checkpoint));
+});
